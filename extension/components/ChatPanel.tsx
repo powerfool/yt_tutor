@@ -76,9 +76,15 @@ const ChatPanel = forwardRef<ChatPanelHandle, Props>(function ChatPanel({
   const [messagesLoaded, setMessagesLoaded] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [loadingSummary, setLoadingSummary] = useState(false);
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
   const prevContextIdRef = useRef<string | null>(null);
   const messagesRef = useRef<HTMLDivElement>(null);
+  // Auto-scroll only while the user is already at the bottom. Scrolling up to
+  // re-read earlier text during streaming must not be yanked back down.
+  const stickToBottomRef = useRef(true);
+  const programmaticScrollRef = useRef(false);
+  const nearBottomRef = useRef(true);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const allMessagesRef = useRef<Message[]>([]);
   const activeStreamId = useRef<string | null>(null);
@@ -206,10 +212,48 @@ const ChatPanel = forwardRef<ChatPanelHandle, Props>(function ChatPanel({
     saveMessages(mode, contextId, updated);
   }
 
-  // Auto-scroll
+  // Auto-scroll only when the user is following the bottom of the conversation.
+  // While streaming, the growing assistant message changes scrollHeight on every
+  // chunk; if the user has scrolled up to read from the top we leave the pane
+  // where it is, and resume following once they scroll back down.
   useEffect(() => {
+    if (!stickToBottomRef.current) return;
+    programmaticScrollRef.current = true;
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    const settle = setTimeout(() => { programmaticScrollRef.current = false; }, 600);
+    return () => clearTimeout(settle);
   }, [messages, streaming]);
+
+  // Watch the scroll position so we know whether the user is still at the bottom.
+  useEffect(() => {
+    const el = messagesRef.current;
+    if (!el) return;
+    const handleScroll = () => {
+      if (programmaticScrollRef.current) return; // our own scrollIntoView, ignore
+      const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+      const nearBottom = distance < 48;
+      nearBottomRef.current = nearBottom;
+      stickToBottomRef.current = nearBottom;
+      // The label differs while streaming, so track the flag in state too.
+      setShowJumpToLatest((prev) => (prev === !nearBottom ? prev : !nearBottom));
+    };
+    el.addEventListener("scroll", handleScroll, { passive: true });
+    el.addEventListener("wheel", handleScroll, { passive: true });
+    el.addEventListener("touchmove", handleScroll, { passive: true });
+    return () => {
+      el.removeEventListener("scroll", handleScroll);
+      el.removeEventListener("wheel", handleScroll);
+      el.removeEventListener("touchmove", handleScroll);
+    };
+  }, []);
+
+  // On a new question, jump back to the bottom and resume following.
+  useEffect(() => {
+    if (!streaming) return;
+    stickToBottomRef.current = true;
+    nearBottomRef.current = true;
+    setShowJumpToLatest(false);
+  }, [streaming]);
 
   // Listen for chat chunks from background
   useEffect(() => {
@@ -598,8 +642,23 @@ const ChatPanel = forwardRef<ChatPanelHandle, Props>(function ChatPanel({
       <div
         ref={messagesRef}
         onMouseUp={handleMessagesMouseUp}
-        className="flex-1 overflow-y-auto px-4 py-4 space-y-6"
+        className="relative flex-1 overflow-y-auto px-4 py-4 space-y-6"
       >
+        {showJumpToLatest && (
+          <button
+            onClick={() => {
+              stickToBottomRef.current = true;
+              bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+            }}
+            className="sticky top-0 left-1/2 -translate-x-1/2 z-10 flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11px] font-medium text-white bg-blue-600 hover:bg-blue-500 shadow-lg transition-colors"
+          >
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+              <line x1="12" y1="5" x2="12" y2="19" /><polyline points="19 12 12 19 5 12" />
+            </svg>
+            {streaming ? "Jump to latest" : "Jump to bottom"}
+          </button>
+        )}
+
         {!showContextId && messages.length === 0 && (
           <p className="text-sm text-gray-400 dark:text-gray-500 text-center mt-8">
             {mode === "webpage"

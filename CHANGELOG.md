@@ -1,5 +1,9 @@
 # Changelog
 
+## [1.0.9] - 2026-12-29
+- Chat no longer yanks you back to the bottom while a reply is streaming — scroll up and it stays where you put it, with a "Jump to latest" button when you drift away from the newest text
+- Fix Suggestions returning four copies of "Tell me more about this topic." on OpenRouter models that wrap the JSON in a fenced block or think before answering — the reply parser now handles both, and reasoning is switched off for the short structured request that generates suggestions
+
 ## [1.0.8] - 2026-12-29
 - Bring your own OpenRouter API key — Settings now offers Anthropic or OpenRouter as your AI provider, with the model ID configurable for OpenRouter
 - Only one provider is active at a time: chat, suggestions and the API key banner all follow the active provider, and a key saved for the other one is never sent

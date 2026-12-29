@@ -2,6 +2,7 @@ import { DEFAULT_PROMPTS, type PromptKey } from "./lib/promptDefaults";
 import {
   ANTHROPIC_MODEL,
   loadProviderSettings,
+  parseSuggestionList,
   type ApiProvider,
   type ProviderSettings,
 } from "./lib/apiProvider";
@@ -192,6 +193,10 @@ function buildChatRequest(
         model: settings.openrouterModel,
         max_tokens: maxTokens,
         stream,
+        // Reasoning models (several OpenRouter models reason by default) would burn
+        // the whole token budget thinking and return empty content — ask for "none"
+        // when the request is meant to be short and structured.
+        ...(maxTokens <= 300 ? { reasoning: { effort: "none" } } : {}),
         // Anthropic takes cacheable system blocks; OpenRouter takes one system message
         messages: [
           { role: "system", content: systemBlocks.map((b) => b.text).join("\n\n") },
@@ -554,11 +559,11 @@ async function handleSuggest(payload: {
     const raw = settings.provider === "openrouter"
       ? ((data as any).choices?.[0]?.message?.content ?? "[]")
       : ((data as any).content?.[0]?.type === "text" ? (data as any).content[0].text : "[]");
-    const jsonMatch = raw.match(/\[[\s\S]*\]/);
-    const suggestions: string[] = jsonMatch ? JSON.parse(jsonMatch[0]) : [];
+    // Robust to prose/fenced/reasoning-prefixed replies — see parseSuggestionList
+    const suggestions = parseSuggestionList(raw);
     const trimmed = suggestions.slice(0, 4);
     while (trimmed.length < 4) trimmed.push("Tell me more about this topic.");
-    console.log(`[suggest] DONE requestId=${requestId} suggestions=${trimmed.length}`);
+    console.log(`[suggest] DONE requestId=${requestId} suggestions=${trimmed.length}${suggestions.length === 0 ? " (model returned no parsable array → filled with defaults)" : ""}`);
     chrome.runtime.sendMessage({ type: "SUGGEST_RESULT", requestId, suggestions: trimmed }).catch(() => {});
   } catch (err) {
     console.log(`[suggest] ERROR requestId=${requestId} → fallback suggestions used (${err instanceof Error ? err.message : err})`);

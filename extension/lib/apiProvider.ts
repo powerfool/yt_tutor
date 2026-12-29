@@ -39,14 +39,44 @@ export const OPENROUTER_MODEL_SUGGESTIONS = [
 ];
 
 export type ProviderSettings = {
-  /** The active provider. */
   provider: ApiProvider;
-  /** Key of the active provider — undefined when it has none saved. */
   apiKey: string | undefined;
   /** Key stored for the inactive provider (informational only). */
   inactiveKey: string | undefined;
   openrouterModel: string;
 };
+
+/**
+ * Extract a JSON array of strings from a model's reply.
+ *
+ * Models don't always honour "return ONLY a JSON array": many wrap it in prose,
+ * and reasoning models (several OpenRouter models have reasoning on by default)
+ * put the array inside a fenced block after a "thinking" preamble. So: prefer a
+ * fenced ```json block, then any fenced block, then the outermost [...] span.
+ */
+export function parseSuggestionList(raw: string): string[] {
+  const candidates: string[] = [];
+
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/gi;
+  for (const match of raw.matchAll(fenced)) candidates.push(match[1]);
+  candidates.push(raw);
+
+  for (const candidate of candidates) {
+    const start = candidate.indexOf("[");
+    const end = candidate.lastIndexOf("]");
+    if (start === -1 || end <= start) continue;
+    try {
+      const parsed = JSON.parse(candidate.slice(start, end + 1));
+      if (Array.isArray(parsed)) {
+        const strings = parsed.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+        if (strings.length > 0) return strings.map((s) => s.trim()).slice(0, 4);
+      }
+    } catch {
+      // try the next candidate
+    }
+  }
+  return [];
+}
 
 export function normalizeProvider(value: unknown): ApiProvider {
   return value === "openrouter" ? "openrouter" : DEFAULT_PROVIDER;

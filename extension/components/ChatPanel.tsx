@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, useCallback, useImperativeHandle, forwardRef } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { PROVIDER_LABELS, loadProviderSettings, type ApiProvider } from "../lib/apiProvider";
 
 type PageMode = "youtube" | "webpage" | "none";
 
@@ -67,6 +68,7 @@ const ChatPanel = forwardRef<ChatPanelHandle, Props>(function ChatPanel({
   const [input, setInput] = useState("");
   const [videoOnly, setVideoOnly] = useState(true);
   const [showKeyBanner, setShowKeyBanner] = useState(false);
+  const [provider, setProvider] = useState<ApiProvider>("anthropic");
   const [streaming, setStreaming] = useState(false);
   const [selectionPopup, setSelectionPopup] = useState<SelectionPopup | null>(null);
   const [suggestions, setSuggestions] = useState<string[] | null>(null);
@@ -108,15 +110,23 @@ const ChatPanel = forwardRef<ChatPanelHandle, Props>(function ChatPanel({
     });
   }, [mode]);
 
-  // Check API key on mount
+  // Check the active provider's API key on mount, and again whenever Settings
+  // saves something (the panel stays mounted while the settings overlay is open).
   useEffect(() => {
-    chrome.storage.local.get("anthropicApiKey", (result) => {
-      const hasKey = !!result.anthropicApiKey;
-      console.log(`[chat-panel] API key check: ${hasKey ? "present" : "missing → showing banner"}`);
-      if (!hasKey) {
-        setShowKeyBanner(true);
-      }
-    });
+    function refresh() {
+      loadProviderSettings().then((settings) => {
+        console.log(`[chat-panel] provider=${settings.provider} API key: ${settings.apiKey ? "present" : "missing → showing banner"}`);
+        setProvider(settings.provider);
+        setShowKeyBanner(!settings.apiKey);
+      });
+    }
+    refresh();
+    const listener = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
+      if (area !== "local") return;
+      if (changes.aiProvider || changes.anthropicApiKey || changes.openrouterApiKey) refresh();
+    };
+    chrome.storage.onChanged.addListener(listener);
+    return () => chrome.storage.onChanged.removeListener(listener);
   }, []);
 
   // Load messages when contextId changes
@@ -248,7 +258,7 @@ const ChatPanel = forwardRef<ChatPanelHandle, Props>(function ChatPanel({
         }
         const displayError =
           msg.error === "no_api_key"
-            ? "Add your Anthropic API key in Settings to use chat."
+            ? `Add your ${PROVIDER_LABELS[provider]} API key in Settings to use chat.`
             : msg.error;
         setMessages((prev) =>
           prev.map((m) =>
@@ -263,7 +273,7 @@ const ChatPanel = forwardRef<ChatPanelHandle, Props>(function ChatPanel({
 
     chrome.runtime.onMessage.addListener(listener);
     return () => chrome.runtime.onMessage.removeListener(listener);
-  }, [contextId, mode]);
+  }, [contextId, mode, provider]);
 
   // Selection popup
   const handleMessagesMouseUp = useCallback(() => {
@@ -531,7 +541,7 @@ const ChatPanel = forwardRef<ChatPanelHandle, Props>(function ChatPanel({
             <line x1="12" y1="9" x2="12" y2="13" /><line x1="12" y1="17" x2="12.01" y2="17" />
           </svg>
           <span className="flex-1 text-amber-800 dark:text-amber-200 leading-relaxed">
-            Chat requires an Anthropic API key.{" "}
+            Chat requires a {PROVIDER_LABELS[provider]} API key.{" "}
             <button
               onClick={() => window.dispatchEvent(new CustomEvent("open-settings"))}
               className="underline underline-offset-2 hover:text-amber-900 dark:hover:text-amber-100 transition-colors"

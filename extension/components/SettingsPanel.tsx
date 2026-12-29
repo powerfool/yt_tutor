@@ -1,12 +1,21 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, type ReactNode } from "react";
 import {
   DEFAULT_PROMPTS,
   YOUTUBE_PROMPT_DEFS,
   WEBPAGE_PROMPT_DEFS,
   type PromptKey,
 } from "../lib/promptDefaults";
+import {
+  DEFAULT_OPENROUTER_MODEL,
+  KEY_STORAGE,
+  OPENROUTER_MODEL_SUGGESTIONS,
+  PROVIDERS,
+  PROVIDER_LABELS,
+  loadProviderSettings,
+  type ApiProvider,
+} from "../lib/apiProvider";
 
 type Props = {
   onClose: () => void;
@@ -39,12 +48,47 @@ function IconChevron({ open }: { open: boolean }) {
   );
 }
 
+// Per-provider key field hints
+const KEY_HINTS: Record<ApiProvider, { placeholder: string; help: ReactNode }> = {
+  anthropic: {
+    placeholder: "sk-ant-…",
+    help: (
+      <>
+        Get yours at{" "}
+        <code className="font-mono text-[11px] bg-gray-100 dark:bg-gray-800 px-1 py-0.5 rounded">
+          console.anthropic.com → API Keys
+        </code>
+        .
+      </>
+    ),
+  },
+  openrouter: {
+    placeholder: "sk-or-v1-…",
+    help: (
+      <>
+        Get yours at{" "}
+        <code className="font-mono text-[11px] bg-gray-100 dark:bg-gray-800 px-1 py-0.5 rounded">
+          openrouter.ai/keys
+        </code>
+        .
+      </>
+    ),
+  },
+};
+
 export default function SettingsPanel({ onClose }: Props) {
-  // ── API key state ─────────────────────────────────────────────────────────
-  const [anthropicKey, setAnthropicKey] = useState("");
-  const [anthropicConfigured, setAnthropicConfigured] = useState(false);
-  const [anthropicEditing, setAnthropicEditing] = useState(false);
-  const [showAnthropic, setShowAnthropic] = useState(false);
+  // ── Provider state ────────────────────────────────────────────────────────
+  // `provider` is the active one. `keys` holds whatever is stored per provider so
+  // the inactive provider can show "Saved" — it is never used for a request.
+  const [provider, setProvider] = useState<ApiProvider>("anthropic");
+  const [keys, setKeys] = useState<Partial<Record<ApiProvider, string>>>({});
+  const [model, setModel] = useState(DEFAULT_OPENROUTER_MODEL);
+  const [modelDraft, setModelDraft] = useState(DEFAULT_OPENROUTER_MODEL);
+
+  // ── API key state (active provider) ───────────────────────────────────────
+  const [keyDraft, setKeyDraft] = useState("");
+  const [editing, setEditing] = useState(false);
+  const [showKey, setShowKey] = useState(false);
   const [keyStatus, setKeyStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
 
   // ── Prompts state ─────────────────────────────────────────────────────────
@@ -53,29 +97,61 @@ export default function SettingsPanel({ onClose }: Props) {
   const [savedCustoms, setSavedCustoms] = useState<Partial<Record<PromptKey, string>>>({});
   const [promptStatus, setPromptStatus] = useState<"idle" | "saving" | "saved">("idle");
 
+  const activeKey = keys[provider];
+  const isOpenRouter = provider === "openrouter";
+
   useEffect(() => {
-    chrome.storage.local.get(["anthropicApiKey", "customPrompts"], (result) => {
-      if (result.anthropicApiKey) {
-        setAnthropicConfigured(true);
-        setAnthropicEditing(false);
-      } else {
-        setAnthropicEditing(true);
+    loadProviderSettings().then((settings) => {
+      const stored: Partial<Record<ApiProvider, string>> = {};
+      if (settings.apiKey) stored[settings.provider] = settings.apiKey;
+      if (settings.inactiveKey) {
+        stored[settings.provider === "openrouter" ? "anthropic" : "openrouter"] = settings.inactiveKey;
       }
+      setProvider(settings.provider);
+      setKeys(stored);
+      setModel(settings.openrouterModel);
+      setModelDraft(settings.openrouterModel);
+      setEditing(!stored[settings.provider]);
+    });
+
+    chrome.storage.local.get("customPrompts", (result) => {
       const customs = (result.customPrompts as Partial<Record<PromptKey, string>>) ?? {};
       setSavedCustoms(customs);
       setDrafts({ ...DEFAULT_PROMPTS, ...customs });
     });
   }, []);
 
-  // ── API key actions ───────────────────────────────────────────────────────
-  async function saveKey() {
+  // ── Provider actions ──────────────────────────────────────────────────────
+  function selectProvider(next: ApiProvider) {
+    if (next === provider) return;
+    setProvider(next);
+    setKeyDraft("");
+    setShowKey(false);
+    setEditing(!keys[next]);
+    setKeyStatus("idle");
+    // Persisted immediately — picking a provider IS the switch.
+    chrome.storage.local.set({ aiProvider: next });
+  }
+
+  // ── API key + model actions ───────────────────────────────────────────────
+  const keyDirty = editing && !!keyDraft.trim();
+  const modelDirty = isOpenRouter && modelDraft.trim() !== model;
+
+  async function saveSettings() {
     setKeyStatus("saving");
     try {
-      if (anthropicEditing && anthropicKey.trim()) {
-        await chrome.storage.local.set({ anthropicApiKey: anthropicKey.trim() });
-        setAnthropicConfigured(true);
-        setAnthropicEditing(false);
-        setAnthropicKey("");
+      if (keyDirty) {
+        const value = keyDraft.trim();
+        await chrome.storage.local.set({ [KEY_STORAGE[provider]]: value });
+        setKeys((prev) => ({ ...prev, [provider]: value }));
+        setEditing(false);
+        setKeyDraft("");
+      }
+      if (modelDirty) {
+        const value = modelDraft.trim() || DEFAULT_OPENROUTER_MODEL;
+        await chrome.storage.local.set({ openrouterModel: value });
+        setModel(value);
+        setModelDraft(value);
       }
       setKeyStatus("saved");
     } catch {
@@ -83,11 +159,11 @@ export default function SettingsPanel({ onClose }: Props) {
     }
   }
 
-  async function clearAnthropicKey() {
-    await chrome.storage.local.remove("anthropicApiKey");
-    setAnthropicConfigured(false);
-    setAnthropicEditing(true);
-    setAnthropicKey("");
+  async function clearKey() {
+    await chrome.storage.local.remove(KEY_STORAGE[provider]);
+    setKeys((prev) => ({ ...prev, [provider]: undefined }));
+    setEditing(true);
+    setKeyDraft("");
     setKeyStatus("idle");
   }
 
@@ -151,19 +227,70 @@ export default function SettingsPanel({ onClose }: Props) {
       {/* Content */}
       <div className="flex-1 overflow-y-auto px-4 py-5 space-y-6">
 
-        {/* API Key */}
+        {/* Provider */}
         <div className="space-y-2">
           <label className="block text-sm font-medium text-gray-800 dark:text-gray-200">
-            Anthropic API Key
+            AI Provider
           </label>
           <p className="text-xs text-gray-500 dark:text-gray-400 leading-relaxed">
-            Required for AI chat. Get yours at{" "}
-            <code className="font-mono text-[11px] bg-gray-100 dark:bg-gray-800 px-1 py-0.5 rounded">
-              console.anthropic.com → API Keys
-            </code>
-            . Stored locally in your browser only.
+            One provider is active at a time — chat and suggestions use only the active key.
+            A key saved for the other provider stays in your browser but is never sent.
           </p>
-          {anthropicConfigured && !anthropicEditing ? (
+          <div className="space-y-1.5">
+            {PROVIDERS.map((p) => {
+              const active = provider === p;
+              const hasKey = !!keys[p];
+              return (
+                <button
+                  key={p}
+                  onClick={() => selectProvider(p)}
+                  className={`w-full flex items-center gap-2.5 rounded-lg border px-3 py-2 text-left transition-colors ${
+                    active
+                      ? "border-blue-400 dark:border-blue-600 bg-blue-50/70 dark:bg-blue-950/30"
+                      : "border-gray-200 dark:border-gray-700 hover:border-gray-300 dark:hover:border-gray-600 hover:bg-gray-50 dark:hover:bg-gray-900/40"
+                  }`}
+                >
+                  <span
+                    className={`w-3.5 h-3.5 rounded-full border-[1.5px] shrink-0 flex items-center justify-center ${
+                      active ? "border-blue-600 dark:border-blue-400" : "border-gray-300 dark:border-gray-600"
+                    }`}
+                  >
+                    {active && <span className="w-1.5 h-1.5 rounded-full bg-blue-600 dark:bg-blue-400" />}
+                  </span>
+                  <span className="flex-1 min-w-0">
+                    <span className={`block text-sm ${active ? "text-gray-900 dark:text-gray-100" : "text-gray-700 dark:text-gray-300"}`}>
+                      {PROVIDER_LABELS[p]}
+                    </span>
+                    <span className="block text-[11px] text-gray-400 dark:text-gray-500 truncate">
+                      {p === "anthropic" ? "Claude, billed by Anthropic" : "Any model, billed by OpenRouter"}
+                    </span>
+                  </span>
+                  <span
+                    className={`text-[10px] font-medium px-1.5 py-0.5 rounded-full shrink-0 ${
+                      hasKey
+                        ? active
+                          ? "bg-green-100 dark:bg-green-900/40 text-green-700 dark:text-green-400"
+                          : "bg-gray-100 dark:bg-gray-800 text-gray-500 dark:text-gray-400"
+                        : "bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-400"
+                    }`}
+                  >
+                    {hasKey ? (active ? "Active" : "Saved") : "No key"}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* API key for the active provider */}
+        <div className="space-y-2">
+          <label className="block text-sm font-medium text-gray-800 dark:text-gray-200">
+            {PROVIDER_LABELS[provider]} API Key
+          </label>
+          <p className="text-xs text-gray-500 dark:text-gray-400 leading-relaxed">
+            {KEY_HINTS[provider].help} Stored locally in your browser only.
+          </p>
+          {activeKey && !editing ? (
             <div className="flex gap-2 items-center">
               <div className="flex-1 flex items-center gap-2 rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/60 px-3 py-2">
                 <span className="text-sm font-mono text-gray-400 dark:text-gray-500 tracking-widest select-none">
@@ -174,13 +301,13 @@ export default function SettingsPanel({ onClose }: Props) {
                 </span>
               </div>
               <button
-                onClick={() => setAnthropicEditing(true)}
+                onClick={() => setEditing(true)}
                 className="px-3 py-2 rounded-lg border border-gray-200 dark:border-gray-700 text-sm text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-100 hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors"
               >
                 Change
               </button>
               <button
-                onClick={clearAnthropicKey}
+                onClick={clearKey}
                 className="px-3 py-2 rounded-lg border border-red-200 dark:border-red-900 text-sm text-red-500 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors"
               >
                 Clear
@@ -189,23 +316,23 @@ export default function SettingsPanel({ onClose }: Props) {
           ) : (
             <div className="flex gap-2">
               <input
-                type={showAnthropic ? "text" : "password"}
-                value={anthropicKey}
-                onChange={(e) => { setAnthropicKey(e.target.value); setKeyStatus("idle"); }}
-                placeholder="sk-ant-…"
-                autoFocus={anthropicEditing && !anthropicConfigured}
+                type={showKey ? "text" : "password"}
+                value={keyDraft}
+                onChange={(e) => { setKeyDraft(e.target.value); setKeyStatus("idle"); }}
+                placeholder={KEY_HINTS[provider].placeholder}
+                autoFocus={editing && !activeKey}
                 className="flex-1 rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/60 px-3 py-2 text-sm font-mono text-gray-900 dark:text-gray-100 placeholder-gray-300 dark:placeholder-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
               />
               <button
                 type="button"
-                onClick={() => setShowAnthropic((p) => !p)}
+                onClick={() => setShowKey((p) => !p)}
                 className="px-2.5 rounded-lg border border-gray-200 dark:border-gray-700 text-gray-400 dark:text-gray-500 hover:text-gray-600 dark:hover:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors"
               >
-                <IconEye open={showAnthropic} />
+                <IconEye open={showKey} />
               </button>
-              {anthropicConfigured && (
+              {activeKey && (
                 <button
-                  onClick={() => { setAnthropicEditing(false); setAnthropicKey(""); }}
+                  onClick={() => { setEditing(false); setKeyDraft(""); }}
                   className="px-3 py-2 rounded-lg border border-gray-200 dark:border-gray-700 text-sm text-gray-500 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors"
                 >
                   Cancel
@@ -214,6 +341,35 @@ export default function SettingsPanel({ onClose }: Props) {
             </div>
           )}
         </div>
+
+        {/* OpenRouter model */}
+        {isOpenRouter && (
+          <div className="space-y-1.5">
+            <label className="block text-sm font-medium text-gray-800 dark:text-gray-200">
+              Model
+            </label>
+            <p className="text-[11px] text-gray-400 dark:text-gray-500 leading-relaxed">
+              Any OpenRouter model ID — browse them at{" "}
+              <code className="font-mono text-[11px] bg-gray-100 dark:bg-gray-800 px-1 py-0.5 rounded">
+                openrouter.ai/models
+              </code>
+              .
+            </p>
+            <input
+              type="text"
+              list="openrouter-models"
+              value={modelDraft}
+              onChange={(e) => { setModelDraft(e.target.value); setKeyStatus("idle"); }}
+              placeholder={DEFAULT_OPENROUTER_MODEL}
+              className="w-full rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/60 px-3 py-2 text-sm font-mono text-gray-900 dark:text-gray-100 placeholder-gray-300 dark:placeholder-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+            />
+            <datalist id="openrouter-models">
+              {OPENROUTER_MODEL_SUGGESTIONS.map((id) => (
+                <option key={id} value={id} />
+              ))}
+            </datalist>
+          </div>
+        )}
 
         {/* Divider */}
         <div className="border-t border-gray-100 dark:border-gray-800" />
@@ -335,11 +491,11 @@ export default function SettingsPanel({ onClose }: Props) {
 
       </div>
 
-      {/* Save footer (API key only) */}
+      {/* Save footer (active provider's key + model) */}
       <div className="px-4 py-3 border-t border-gray-200 dark:border-gray-800 shrink-0 flex items-center gap-3">
         <button
-          onClick={saveKey}
-          disabled={keyStatus === "saving" || (!anthropicEditing || !anthropicKey.trim())}
+          onClick={saveSettings}
+          disabled={keyStatus === "saving" || (!keyDirty && !modelDirty)}
           className="flex-1 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-40 disabled:cursor-not-allowed text-white text-sm font-medium transition-colors"
         >
           {keyStatus === "saving" ? "Saving…" : "Save"}

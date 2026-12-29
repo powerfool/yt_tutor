@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.8] - 2026-12-29
+- Bring your own OpenRouter API key — Settings now offers Anthropic or OpenRouter as your AI provider, with the model ID configurable for OpenRouter
+- Only one provider is active at a time: chat, suggestions and the API key banner all follow the active provider, and a key saved for the other one is never sent
+- Provider-specific error messages (invalid key, exhausted credits, unknown model, rate limits) for both providers
+- Fix a crash in webpage mode when the page content hadn't been extracted yet (`PROMPTS is not defined`) — chat would spin forever instead of replying
+- Fix `npm run build` in a fresh clone: the extension build picked up the web app's PostCSS config from the repo root and failed when the root dependencies weren't installed
+
 ## [1.0.7] - 2026-06-29
 - YouTube Shorts now supported — transcript and chat work on Shorts videos with captions
 - Title pill now appears in chat as soon as you navigate to a video, without needing to send a message first

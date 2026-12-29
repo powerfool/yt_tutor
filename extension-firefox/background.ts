@@ -7,6 +7,12 @@
 // When changing shared logic, apply to both extension/background.ts and this file.
 
 import { DEFAULT_PROMPTS, type PromptKey } from "./lib/promptDefaults";
+import {
+  ANTHROPIC_MODEL,
+  loadProviderSettings,
+  type ApiProvider,
+  type ProviderSettings,
+} from "./lib/apiProvider";
 
 console.log("[background] service worker started");
 
@@ -162,6 +168,176 @@ async function ensureWebpageContent(ctx: WebpageContext): Promise<WebpageContext
   return ctx;
 }
 
+// ── Provider plumbing ────────────────────────────────────────────────────────
+// Anthropic and OpenRouter differ in request shape, error shape and streaming
+// event shape, so all three are funnelled through the helpers below. Callers stay
+// provider-agnostic and never touch either API's specifics directly.
+
+type SystemBlock = { type: string; text: string; cache_control?: { type: string } };
+
+type ApiRequest = { url: string; headers: Record<string, string>; body: string; model: string };
+
+function buildChatRequest(
+  settings: ProviderSettings,
+  systemBlocks: SystemBlock[],
+  history: HistoryMessage[],
+  message: string,
+  maxTokens: number,
+  stream: boolean
+): ApiRequest {
+  const apiKey = settings.apiKey ?? "";
+
+  if (settings.provider === "openrouter") {
+    return {
+      url: "https://openrouter.ai/api/v1/chat/completions",
+      model: settings.openrouterModel,
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: settings.openrouterModel,
+        max_tokens: maxTokens,
+        stream,
+        // Anthropic takes cacheable system blocks; OpenRouter takes one system message
+        messages: [
+          { role: "system", content: systemBlocks.map((b) => b.text).join("\n\n") },
+          ...history,
+          { role: "user", content: message },
+        ],
+      }),
+    };
+  }
+
+  return {
+    url: "https://api.anthropic.com/v1/messages",
+    model: ANTHROPIC_MODEL,
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": apiKey,
+      "anthropic-version": "2023-06-01",
+      "anthropic-beta": "prompt-caching-2024-07-31",
+      "anthropic-dangerous-direct-browser-access": "true",
+    },
+    body: JSON.stringify({
+      model: ANTHROPIC_MODEL,
+      max_tokens: maxTokens,
+      stream,
+      system: systemBlocks,
+      messages: [...history, { role: "user", content: message }],
+    }),
+  };
+}
+
+// Turns a failed response into a message the user can act on.
+async function describeApiError(provider: ApiProvider, response: Response): Promise<string> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const data = await response.json().catch(() => ({} as any));
+  const errMsg: string = (data as { error?: { message?: string } })?.error?.message ?? `HTTP ${response.status}`;
+  console.log(`[api] ${provider} error status=${response.status} message="${errMsg}"`);
+
+  if (provider === "openrouter") {
+    if (response.status === 401 || response.status === 403) return "Invalid OpenRouter API key. Check your key in Settings.";
+    if (response.status === 402) return "OpenRouter credits exhausted. Top up your OpenRouter account.";
+    if (response.status === 404) return `OpenRouter: model not found (${errMsg}). Check the model ID in Settings.`;
+    if (response.status === 429) return "Rate limited. Please wait a moment.";
+    if (response.status >= 500) return `OpenRouter is having trouble (${response.status}). Try again soon.`;
+    return `OpenRouter error ${response.status}: ${errMsg}`;
+  }
+
+  if (response.status === 401 && !errMsg.toLowerCase().includes("cors") && !errMsg.toLowerCase().includes("browser")) {
+    return "Invalid API key. Check your key in Settings.";
+  }
+  if (response.status === 402 || (response.status === 400 && errMsg.toLowerCase().includes("credit"))) {
+    return "Credit balance too low. Top up your Anthropic account.";
+  }
+  if (response.status === 429) return "Rate limited. Please wait a moment.";
+  if (response.status === 529) return "Anthropic API overloaded. Try again soon.";
+  return `API error ${response.status}: ${errMsg}`;
+}
+
+// What one parsed SSE event means, in provider-neutral terms.
+type StreamEvent = { text?: string; truncated?: boolean; error?: string };
+type StreamResult = { chars: number; truncated: boolean; error: string | null };
+
+function parseAnthropicEvent(event: unknown): StreamEvent | null {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const e = event as any;
+  if (e?.type === "content_block_delta" && e.delta?.type === "text_delta") return { text: e.delta.text };
+  if (e?.type === "message_delta" && e.delta?.stop_reason === "max_tokens") return { truncated: true };
+  if (e?.type === "error") return { error: e.error?.message ?? "API error" };
+  return null;
+}
+
+function parseOpenRouterEvent(event: unknown): StreamEvent | null {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const choice = (event as any)?.choices?.[0];
+  if (!choice) return null;
+  if (choice.error) return { error: choice.error.message ?? "OpenRouter error" };
+  if (typeof choice.delta?.content === "string" && choice.delta.content) return { text: choice.delta.content };
+  if (choice.finish_reason === "length") return { truncated: true };
+  return null;
+}
+
+function parseStreamEvent(provider: ApiProvider) {
+  return provider === "openrouter" ? parseOpenRouterEvent : parseAnthropicEvent;
+}
+
+async function readSseStream(
+  body: ReadableStream<Uint8Array>,
+  parseEvent: (event: unknown) => StreamEvent | null,
+  onText: (text: string) => void
+): Promise<StreamResult> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let chars = 0;
+  let truncated = false;
+  let error: string | null = null;
+
+  function handleEvent(raw: string) {
+    if (raw === "[DONE]") return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return; // malformed SSE line — skip
+    }
+    const event = parseEvent(parsed);
+    if (!event) return;
+    if (event.text) {
+      chars += event.text.length;
+      onText(event.text);
+    }
+    if (event.truncated) truncated = true;
+    if (event.error) error = event.error;
+  }
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) {
+      buffer += decoder.decode(); // flush any bytes held for multi-byte UTF-8
+      break;
+    }
+    buffer += decoder.decode(value, { stream: true });
+
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+
+    for (const line of lines) {
+      // Non-data lines are skipped — OpenRouter sends ": PROCESSING" keep-alive comments
+      if (!line.startsWith("data: ")) continue;
+      handleEvent(line.slice(6).trim());
+    }
+  }
+
+  // The last event may arrive without a trailing newline
+  const tail = buffer.trim();
+  if (tail.startsWith("data: ")) handleEvent(tail.slice(6).trim());
+
+  return { chars, truncated, error };
+}
+
 // ── Chat streaming ───────────────────────────────────────────────────────────
 
 async function handleChat(payload: {
@@ -179,12 +355,12 @@ async function handleChat(payload: {
     mode = "youtube", webpageContext,
   } = payload;
 
-  console.log(`[chat] START streamId=${streamId} mode=${mode} videoId=${videoId} history=${history.length}msgs videoOnly=${videoOnly}`);
+  const settings = await loadProviderSettings();
+  const apiKey = settings.apiKey;
 
-  const stored = await chrome.storage.local.get("anthropicApiKey");
-  const apiKey = stored.anthropicApiKey as string | undefined;
+  console.log(`[chat] START streamId=${streamId} provider=${settings.provider} mode=${mode} videoId=${videoId} history=${history.length}msgs videoOnly=${videoOnly}`);
 
-  console.log(`[chat] API key: ${apiKey ? "present" : "missing"}`);
+  console.log(`[chat] API key (${settings.provider}): ${apiKey ? "present" : "missing"}`);
 
   if (!apiKey) {
     chrome.runtime.sendMessage({
@@ -205,7 +381,7 @@ async function handleChat(payload: {
       ctx = await ensureWebpageContent(ctx);
       systemBlocks = buildWebpageSystemBlocks(ctx, videoOnly);
     } else {
-      systemBlocks = [{ type: "text", text: PROMPTS.webpageSystem }];
+      systemBlocks = [{ type: "text", text: p("webpageSystem") }];
     }
   } else {
     // YouTube mode — use stored transcript
@@ -226,95 +402,43 @@ async function handleChat(payload: {
   }
 
   try {
-    console.log("[chat] calling Anthropic API...");
-    const response = await fetch("https://api.anthropic.com/v1/messages", {
+    const request = buildChatRequest(settings, systemBlocks, history, message, 8192, true);
+    console.log(`[chat] calling ${settings.provider} (${request.model})...`);
+    const response = await fetch(request.url, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-api-key": apiKey,
-        "anthropic-version": "2023-06-01",
-        "anthropic-beta": "prompt-caching-2024-07-31",
-        "anthropic-dangerous-direct-browser-access": "true",
-      },
-      body: JSON.stringify({
-        model: "claude-sonnet-4-6",
-        max_tokens: 8192,
-        stream: true,
-        system: systemBlocks,
-        messages: [...history, { role: "user", content: message }],
-      }),
+      headers: request.headers,
+      body: request.body,
     });
 
     console.log(`[chat] response status: ${response.status}`);
 
     if (!response.ok) {
-      const errorData = await response.json().catch(() => ({}));
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const errMsg = (errorData as any)?.error?.message ?? `HTTP ${response.status}`;
-      let userError = `API error ${response.status}: ${errMsg}`;
-      if (response.status === 401 && !errMsg.toLowerCase().includes("cors") && !errMsg.toLowerCase().includes("browser")) {
-        userError = "Invalid API key. Check your key in Settings.";
-      }
-      else if (response.status === 402 || (response.status === 400 && errMsg.toLowerCase().includes("credit"))) {
-        userError = "Credit balance too low. Top up your Anthropic account.";
-      } else if (response.status === 429) userError = "Rate limited. Please wait a moment.";
-      else if (response.status === 529) userError = "Anthropic API overloaded. Try again soon.";
-      console.log(`[chat] ERROR streamId=${streamId} status=${response.status} errMsg="${errMsg}" → "${userError}"`);
+      const userError = await describeApiError(settings.provider, response);
+      console.log(`[chat] ERROR streamId=${streamId} status=${response.status} → "${userError}"`);
       chrome.runtime.sendMessage({ type: "CHAT_ERROR", streamId, error: userError }).catch(() => {});
       return;
     }
 
-    const reader = response.body!.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    let totalChars = 0;
     let firstChunkLogged = false;
-    let hitTokenLimit = false;
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
-        buffer += decoder.decode(); // flush any bytes held for multi-byte UTF-8
-        break;
+    const result = await readSseStream(response.body!, parseStreamEvent(settings.provider), (chunk) => {
+      if (!firstChunkLogged) {
+        console.log(`[chat] streaming... streamId=${streamId}`);
+        firstChunkLogged = true;
       }
-      buffer += decoder.decode(value, { stream: true });
+      chrome.runtime.sendMessage({
+        type: "CHAT_CHUNK",
+        streamId,
+        chunk,
+      }).catch(() => {});
+    });
 
-      const lines = buffer.split("\n");
-      buffer = lines.pop() ?? "";
-
-      for (const line of lines) {
-        if (!line.startsWith("data: ")) continue;
-        const data = line.slice(6).trim();
-        if (data === "[DONE]") continue;
-        try {
-          const parsed = JSON.parse(data);
-          if (
-            parsed.type === "content_block_delta" &&
-            parsed.delta?.type === "text_delta"
-          ) {
-            if (!firstChunkLogged) {
-              console.log(`[chat] streaming... streamId=${streamId}`);
-              firstChunkLogged = true;
-            }
-            totalChars += parsed.delta.text.length;
-            chrome.runtime.sendMessage({
-              type: "CHAT_CHUNK",
-              streamId,
-              chunk: parsed.delta.text,
-            }).catch(() => {});
-          } else if (
-            parsed.type === "message_delta" &&
-            parsed.delta?.stop_reason === "max_tokens"
-          ) {
-            hitTokenLimit = true;
-          }
-        } catch {
-          // malformed SSE line — skip
-        }
-      }
+    if (result.error) {
+      console.log(`[chat] ERROR streamId=${streamId} → "${result.error}"`);
+      chrome.runtime.sendMessage({ type: "CHAT_ERROR", streamId, error: result.error }).catch(() => {});
+      return;
     }
 
-    if (hitTokenLimit) {
+    if (result.truncated) {
       chrome.runtime.sendMessage({
         type: "CHAT_CHUNK",
         streamId,
@@ -322,7 +446,7 @@ async function handleChat(payload: {
       }).catch(() => {});
     }
 
-    console.log(`[chat] DONE streamId=${streamId} totalChars=${totalChars}`);
+    console.log(`[chat] DONE streamId=${streamId} totalChars=${result.chars}`);
     chrome.runtime.sendMessage({ type: "CHAT_DONE", streamId }).catch(() => {});
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : "Network error";
@@ -347,12 +471,13 @@ async function handleSuggest(payload: {
   const { videoId, history, requestId, mode = "youtube", webpageContext } = payload;
 
   const hasPrior = history.filter((m) => m.role === "user" || m.role === "assistant").length > 0;
-  console.log(`[suggest] START requestId=${requestId} mode=${mode} videoId=${videoId} history=${history.length}msgs hasPrior=${hasPrior}`);
 
-  const stored = await chrome.storage.local.get("anthropicApiKey");
-  const apiKey = stored.anthropicApiKey as string | undefined;
+  const settings = await loadProviderSettings();
+  const apiKey = settings.apiKey;
 
-  console.log(`[suggest] API key: ${apiKey ? "present" : "missing"}`);
+  console.log(`[suggest] START requestId=${requestId} provider=${settings.provider} mode=${mode} videoId=${videoId} history=${history.length}msgs hasPrior=${hasPrior}`);
+
+  console.log(`[suggest] API key (${settings.provider}): ${apiKey ? "present" : "missing"}`);
 
   if (!apiKey) {
     const defaults = mode === "webpage"
@@ -419,31 +544,23 @@ async function handleSuggest(payload: {
   }
 
   try {
-    console.log("[suggest] calling Anthropic API...");
-    const response = await fetch("https://api.anthropic.com/v1/messages", {
+    const request = buildChatRequest(settings, [systemBlock], [], userPrompt, 300, false);
+    console.log(`[suggest] calling ${settings.provider} (${request.model})...`);
+    const response = await fetch(request.url, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-api-key": apiKey,
-        "anthropic-version": "2023-06-01",
-        "anthropic-beta": "prompt-caching-2024-07-31",
-        "anthropic-dangerous-direct-browser-access": "true",
-      },
-      body: JSON.stringify({
-        model: "claude-sonnet-4-6",
-        max_tokens: 300,
-        system: [systemBlock],
-        messages: [{ role: "user", content: userPrompt }],
-      }),
+      headers: request.headers,
+      body: request.body,
     });
 
     console.log(`[suggest] response status: ${response.status}`);
 
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) throw new Error(await describeApiError(settings.provider, response));
 
     const data = await response.json();
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const raw = (data as any).content?.[0]?.type === "text" ? (data as any).content[0].text : "[]";
+    const raw = settings.provider === "openrouter"
+      ? ((data as any).choices?.[0]?.message?.content ?? "[]")
+      : ((data as any).content?.[0]?.type === "text" ? (data as any).content[0].text : "[]");
     const jsonMatch = raw.match(/\[[\s\S]*\]/);
     const suggestions: string[] = jsonMatch ? JSON.parse(jsonMatch[0]) : [];
     const trimmed = suggestions.slice(0, 4);

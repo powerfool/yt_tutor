@@ -56,7 +56,9 @@ A gear icon in the tab bar opens the settings page. Add your Anthropic and YouTu
 
 ### Browser Extension
 
-An injected sidebar on YouTube pages and any webpage — no web app required. Click the YT Tutor icon on any tab and the chat + notebook UI appears in a compact panel. It calls the Anthropic API directly with your own key, and all data is stored in the browser (`chrome.storage.local`) — no server, no account needed.
+An injected sidebar on YouTube pages and any webpage — no web app required. Click the YT Tutor icon on any tab and the chat + notebook UI appears in a compact panel. It calls Anthropic or OpenRouter directly with your own key, and all data is stored in the browser (`chrome.storage.local`) — no server, no account needed.
+
+**Your own key, your choice of provider:** Settings lets you pick **Anthropic** (Claude, billed by Anthropic) or **OpenRouter** (any of its models, billed by OpenRouter). Exactly one provider is active at a time — chat and suggestions use only the active provider's key. Picking OpenRouter also lets you set the model ID. Keys stay in the browser and never touch a server.
 
 **On YouTube:** the sidebar loads the video transcript and chats about it, exactly like the web app.
 
@@ -137,7 +139,7 @@ Open [http://localhost:3000](http://localhost:3000) and sign in with the `ADMIN_
 
 ## Browser Extension
 
-The extension injects a sidebar directly into YouTube pages — same chat and notebook UI as the web app, but running entirely in the browser with no server required. It calls the Anthropic API directly with your own key; all data is stored in `chrome.storage.local`.
+The extension injects a sidebar directly into YouTube pages — same chat and notebook UI as the web app, but running entirely in the browser with no server required. It calls Anthropic or OpenRouter directly with your own key; all data is stored in `chrome.storage.local`.
 
 ### Install
 
@@ -155,7 +157,7 @@ Then in Chrome:
 
 ### Setup
 
-Open any YouTube video → click the **YT Tutor** icon in the toolbar → open **Settings** (⚙) → paste your Anthropic API key.
+Open any YouTube video → click the **YT Tutor** icon in the toolbar → open **Settings** (⚙) → choose **Anthropic** or **OpenRouter** as your provider, then paste the matching API key (for OpenRouter, also set the model ID). Only the active provider's key is used.
 
 ### Usage
 
